@@ -1,5 +1,7 @@
 # Genesis Blackbox
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-johannschiffer-genesis-blackbox-55875eb9/badge.svg)](https://www.tensorblock.co/mcp/servers/github-johannschiffer-genesis-blackbox-55875eb9)
+
 [![PyPI version](https://img.shields.io/pypi/v/genesis-blackbox.svg)](https://pypi.org/project/genesis-blackbox/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
