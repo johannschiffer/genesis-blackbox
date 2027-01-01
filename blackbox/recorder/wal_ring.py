@@ -5,6 +5,7 @@ Stores application events, HTTP transactions, SQL queries, and runtime state mut
 """
 
 import os
+import sys
 import time
 import json
 import sqlite3
@@ -23,7 +24,8 @@ class WalRingBuffer:
         self,
         db_path: str = ":memory:",
         max_records: int = 5000,
-        prune_batch_size: int = 500
+        prune_batch_size: int = 500,
+        fallback_to_memory: bool = False,
     ):
         self.db_path = db_path
         self.max_records = max(10, max_records)
@@ -31,13 +33,31 @@ class WalRingBuffer:
         self._lock = threading.Lock()
         self._insert_counter = 0
         self._closed = False
+        self.degraded_to_memory = False
+        self._conn = None
 
-        # Initialize directory if persistent database
-        if self.db_path != ":memory:":
-            os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
-
-        self._conn = self._create_connection()
-        self._init_schema()
+        try:
+            if self.db_path != ":memory:":
+                os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+            self._conn = self._create_connection()
+            self._init_schema()
+        except (sqlite3.DatabaseError, OSError) as exc:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+            if not fallback_to_memory or self.db_path == ":memory:":
+                raise
+            print(
+                f"[Genesis-Blackbox] Warning: WAL unavailable at {self.db_path} ({exc}); falling back to in-memory buffer.",
+                file=sys.stderr,
+            )
+            self.db_path = ":memory:"
+            self.degraded_to_memory = True
+            self._conn = self._create_connection()
+            self._init_schema()
 
     def __enter__(self) -> "WalRingBuffer":
         return self

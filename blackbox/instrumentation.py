@@ -45,7 +45,7 @@ def auto_instrument(
     if isinstance(wal_path, WalRingBuffer):
         wal_ring = wal_path
     else:
-        wal_ring = WalRingBuffer(db_path=str(wal_path))
+        wal_ring = WalRingBuffer(db_path=str(wal_path), fallback_to_memory=True)
 
     # 2. Automatically install exception hook
     install_exception_hook(wal_ring=wal_ring)
