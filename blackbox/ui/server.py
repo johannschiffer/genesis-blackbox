@@ -1216,6 +1216,20 @@ class BlackboxUIRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"File not found: {target_file}"}, status=404)
             return
 
+        real_target = os.path.realpath(os.path.abspath(target_file))
+        allowed_roots = getattr(self.server, "allowed_roots", [os.path.realpath(os.getcwd())])
+        in_workspace = False
+        for root in allowed_roots:
+            try:
+                if os.path.commonpath([root, real_target]) == root:
+                    in_workspace = True
+                    break
+            except ValueError:
+                continue
+        if not in_workspace:
+            self._send_json({"error": "Forbidden: file path outside workspace"}, status=403)
+            return
+
         # The shared graph is mutated by parse_file; concurrent requests must not interleave.
         with self.server._graph_lock:
             self.ast_graph.parse_file(target_file)
@@ -1349,6 +1363,16 @@ def create_ui_server(
     server.compiler = CausalCrashCompiler(server.wal_ring, server.ast_graph)
     server._graph_lock = threading.Lock()
     server._stop_event = threading.Event()
+    allowed_roots = [os.path.realpath(os.getcwd())]
+    if db_path and db_path != ":memory:":
+        db_dir = os.path.realpath(os.path.dirname(os.path.abspath(db_path)))
+        if db_dir not in allowed_roots:
+            allowed_roots.append(db_dir)
+        if os.path.basename(db_dir) == ".blackbox":
+            proj_root = os.path.realpath(os.path.dirname(db_dir))
+            if proj_root not in allowed_roots:
+                allowed_roots.append(proj_root)
+    server.allowed_roots = allowed_roots
     return server
 
 

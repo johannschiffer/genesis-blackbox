@@ -292,10 +292,14 @@ class EgressMocker:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     status_code = int(getattr(resp, "status_code", 200) or 200)
                     resp_headers = dict(getattr(resp, "headers", {}) or {})
-                    try:
-                        body_bytes = resp.content if getattr(resp, "content", None) is not None else b""
-                    except Exception:
-                        body_bytes = b""
+                    is_streaming = bool(kwargs.get("stream", False)) and not getattr(resp, "_content_consumed", False)
+                    if is_streaming:
+                        body_bytes = b"<streaming-response>"
+                    else:
+                        try:
+                            body_bytes = resp.content if getattr(resp, "content", None) is not None else b""
+                        except Exception:
+                            body_bytes = b""
                     mocker._record_egress(
                         method=method_up,
                         raw_url=str(getattr(resp, "url", None) or raw_url),
@@ -345,10 +349,14 @@ class EgressMocker:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     status_code = int(getattr(resp, "status_code", 200) or 200)
                     resp_headers = dict(getattr(resp, "headers", {}) or {})
-                    try:
-                        body_bytes = resp.content or b""
-                    except Exception:
-                        body_bytes = b""
+                    is_streaming = bool(kwargs.get("stream", False)) and not getattr(resp, "is_stream_consumed", False)
+                    if is_streaming:
+                        body_bytes = b"<streaming-response>"
+                    else:
+                        try:
+                            body_bytes = resp.content or b""
+                        except Exception:
+                            body_bytes = b""
                     mocker._record_egress(
                         method=method_up,
                         raw_url=raw_url,
@@ -385,10 +393,14 @@ class EgressMocker:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     status_code = int(getattr(resp, "status_code", 200) or 200)
                     resp_headers = dict(getattr(resp, "headers", {}) or {})
-                    try:
-                        body_bytes = resp.content or b""
-                    except Exception:
-                        body_bytes = b""
+                    is_streaming = bool(kwargs.get("stream", False)) and not getattr(resp, "is_stream_consumed", False)
+                    if is_streaming:
+                        body_bytes = b"<streaming-response>"
+                    else:
+                        try:
+                            body_bytes = resp.content or b""
+                        except Exception:
+                            body_bytes = b""
                     mocker._record_egress(
                         method=method_up,
                         raw_url=raw_url,
@@ -564,11 +576,32 @@ class EgressMocker:
 
         lines = [
             "import io as _bb_io",
+            "import json as _bb_json",
+            "from contextlib import ExitStack as _bb_ExitStack, contextmanager as _bb_contextmanager",
             "from unittest.mock import patch as _bb_patch",
             "from urllib.parse import urlsplit as _bb_urlsplit",
             "",
             f"_BLACKBOX_EGRESS_STUBS = {repr(serialized_stubs)}",
             "_blackbox_egress_cursor = 0",
+            "",
+            "",
+            "def _blackbox_match_stub(req_method, req_url):",
+            "    global _blackbox_egress_cursor",
+            "    method = str(req_method or 'GET').upper()",
+            "    req_parts = _bb_urlsplit(str(req_url))",
+            "    for stub in _BLACKBOX_EGRESS_STUBS:",
+            "        stub_parts = _bb_urlsplit(stub['url'])",
+            "        if stub['method'] == method and stub_parts.netloc == req_parts.netloc and stub_parts.path == req_parts.path:",
+            "            return stub",
+            "    for stub in _BLACKBOX_EGRESS_STUBS:",
+            "        stub_parts = _bb_urlsplit(stub['url'])",
+            "        if stub['method'] == method and stub_parts.path == req_parts.path:",
+            "            return stub",
+            "    if _BLACKBOX_EGRESS_STUBS:",
+            "        chosen = _BLACKBOX_EGRESS_STUBS[min(_blackbox_egress_cursor, len(_BLACKBOX_EGRESS_STUBS) - 1)]",
+            "        _blackbox_egress_cursor += 1",
+            "        return chosen",
+            "    return {'status_code': 200, 'response_headers': {}, 'response_body': '', 'url': str(req_url)}",
             "",
             "",
             "class _BlackboxMockHTTPResponse:",
@@ -604,22 +637,65 @@ class EgressMocker:
             "        self.close()",
             "",
             "",
+            "class _BlackboxMockRequestsResponse:",
+            "    def __init__(self, body_bytes, status_code, headers, url):",
+            "        self.content = body_bytes",
+            "        self.status_code = status_code",
+            "        self.headers = headers",
+            "        self.url = url",
+            "        self.text = body_bytes.decode('utf-8', errors='replace')",
+            "        self.ok = status_code < 400",
+            "",
+            "    def json(self):",
+            "        return _bb_json.loads(self.text)",
+            "",
+            "    def raise_for_status(self):",
+            "        if self.status_code >= 400:",
+            "            raise RuntimeError(f'HTTP {self.status_code} for {self.url}')",
+            "",
+            "    def iter_lines(self, *args, **kwargs):",
+            "        return iter(self.content.splitlines())",
+            "",
+            "    def iter_content(self, chunk_size=1024, *args, **kwargs):",
+            "        for i in range(0, len(self.content), chunk_size or 1024):",
+            "            yield self.content[i:i + (chunk_size or 1024)]",
+            "",
+            "    def close(self):",
+            "        return None",
+            "",
+            "    def __enter__(self):",
+            "        return self",
+            "",
+            "    def __exit__(self, exc_type, exc_val, exc_tb):",
+            "        self.close()",
+            "",
+            "",
+            "class _BlackboxMockHttpxResponse:",
+            "    def __init__(self, body_bytes, status_code, headers, url):",
+            "        self.content = body_bytes",
+            "        self.status_code = status_code",
+            "        self.headers = headers",
+            "        self.url = url",
+            "        self.text = body_bytes.decode('utf-8', errors='replace')",
+            "",
+            "    def json(self):",
+            "        return _bb_json.loads(self.text)",
+            "",
+            "    def raise_for_status(self):",
+            "        if self.status_code >= 400:",
+            "            raise RuntimeError(f'HTTP {self.status_code} for {self.url}')",
+            "",
+            "    def close(self):",
+            "        return None",
+            "",
+            "    async def aclose(self):",
+            "        return None",
+            "",
+            "",
             "def _blackbox_mock_urlopen(req, *args, **kwargs):",
-            "    global _blackbox_egress_cursor",
             "    req_url = getattr(req, 'full_url', str(req))",
             "    req_method = (req.get_method() if hasattr(req, 'get_method') else 'GET').upper()",
-            "    req_parts = _bb_urlsplit(req_url)",
-            "    chosen = None",
-            "    for stub in _BLACKBOX_EGRESS_STUBS:",
-            "        stub_parts = _bb_urlsplit(stub['url'])",
-            "        if stub['method'] == req_method and stub_parts.netloc == req_parts.netloc and stub_parts.path == req_parts.path:",
-            "            chosen = stub",
-            "            break",
-            "    if chosen is None and _BLACKBOX_EGRESS_STUBS:",
-            "        chosen = _BLACKBOX_EGRESS_STUBS[min(_blackbox_egress_cursor, len(_BLACKBOX_EGRESS_STUBS) - 1)]",
-            "        _blackbox_egress_cursor += 1",
-            "    if chosen is None:",
-            "        chosen = {'status_code': 200, 'response_headers': {}, 'response_body': '', 'url': req_url}",
+            "    chosen = _blackbox_match_stub(req_method, req_url)",
             "    body_bytes = str(chosen.get('response_body', '')).encode('utf-8')",
             "    return _BlackboxMockHTTPResponse(",
             "        body_bytes=body_bytes,",
@@ -629,7 +705,49 @@ class EgressMocker:
             "    )",
             "",
             "",
+            "def _blackbox_mock_requests_request(method, url, *args, **kwargs):",
+            "    chosen = _blackbox_match_stub(method, url)",
+            "    body_bytes = str(chosen.get('response_body', '')).encode('utf-8')",
+            "    return _BlackboxMockRequestsResponse(",
+            "        body_bytes=body_bytes,",
+            "        status_code=int(chosen.get('status_code', 200)),",
+            "        headers=dict(chosen.get('response_headers') or {}),",
+            "        url=chosen.get('url', str(url)),",
+            "    )",
+            "",
+            "",
+            "def _blackbox_mock_httpx_send(request, *args, **kwargs):",
+            "    req_url = str(getattr(request, 'url', ''))",
+            "    req_method = str(getattr(request, 'method', 'GET')).upper()",
+            "    chosen = _blackbox_match_stub(req_method, req_url)",
+            "    body_bytes = str(chosen.get('response_body', '')).encode('utf-8')",
+            "    return _BlackboxMockHttpxResponse(",
+            "        body_bytes=body_bytes,",
+            "        status_code=int(chosen.get('status_code', 200)),",
+            "        headers=dict(chosen.get('response_headers') or {}),",
+            "        url=chosen.get('url', req_url),",
+            "    )",
+            "",
+            "",
+            "async def _blackbox_mock_httpx_async_send(request, *args, **kwargs):",
+            "    return _blackbox_mock_httpx_send(request, *args, **kwargs)",
+            "",
+            "",
+            "@_bb_contextmanager",
             "def _blackbox_mock_egress():",
-            "    return _bb_patch('urllib.request.urlopen', side_effect=_blackbox_mock_urlopen)",
+            "    with _bb_ExitStack() as stack:",
+            "        stack.enter_context(_bb_patch('urllib.request.urlopen', side_effect=_blackbox_mock_urlopen))",
+            "        try:",
+            "            import requests.sessions as _bb_req_sessions",
+            "            stack.enter_context(_bb_patch.object(_bb_req_sessions.Session, 'request', side_effect=_blackbox_mock_requests_request))",
+            "        except ImportError:",
+            "            pass",
+            "        try:",
+            "            import httpx as _bb_httpx",
+            "            stack.enter_context(_bb_patch.object(_bb_httpx.Client, 'send', side_effect=_blackbox_mock_httpx_send))",
+            "            stack.enter_context(_bb_patch.object(_bb_httpx.AsyncClient, 'send', side_effect=_blackbox_mock_httpx_async_send))",
+            "        except ImportError:",
+            "            pass",
+            "        yield",
         ]
         return "\n".join(lines)

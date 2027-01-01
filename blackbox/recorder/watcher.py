@@ -6,6 +6,7 @@ runs only impacted tests with Blackbox capture, rotates baseline on clean pass,
 and compiles autopsy/diff/reproducer artifacts immediately on failure.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -41,7 +42,38 @@ class SurgicalWatcher:
         self.baseline_path = baseline_path or BaselineManager.default_baseline_path(self.db_path)
         self.interval = max(0.05, float(interval))
         self.auto_baseline = auto_baseline
-        self._snapshot: Dict[str, Tuple[int, int]] = self._scan_files()
+        self._state_path = os.path.join(os.path.dirname(self.db_path) or self.root_dir, "watch_state.json")
+        loaded = self._load_snapshot()
+        self._snapshot: Dict[str, Tuple[int, int]] = loaded if loaded is not None else self._scan_files()
+
+    def _load_snapshot(self) -> Optional[Dict[str, Tuple[int, int]]]:
+        """Loads a previously persisted os.stat snapshot for --once invocations."""
+        if not os.path.isfile(self._state_path):
+            return None
+        try:
+            with open(self._state_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return None
+            out: Dict[str, Tuple[int, int]] = {}
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, list) and len(v) == 2:
+                    out[k] = (int(v[0]), int(v[1]))
+            return out
+        except Exception:
+            return None
+
+    def _save_snapshot(self, snapshot: Dict[str, Tuple[int, int]]) -> None:
+        """Persists the current os.stat snapshot beside the WAL database."""
+        try:
+            parent = os.path.dirname(self._state_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            serializable = {k: [v[0], v[1]] for k, v in snapshot.items()}
+            with open(self._state_path, "w", encoding="utf-8") as f:
+                json.dump(serializable, f)
+        except Exception:
+            pass
 
     def _scan_files(self) -> Dict[str, Tuple[int, int]]:
         """Collects (st_mtime_ns, st_size) via os.stat for all watched source files."""
@@ -153,6 +185,7 @@ class SurgicalWatcher:
         """Performs one deterministic poll-and-verify cycle."""
         changed_files = self._detect_changes()
         if not changed_files:
+            self._save_snapshot(self._snapshot)
             return {
                 "changed_files": [],
                 "impacted_tests": [],
@@ -169,6 +202,7 @@ class SurgicalWatcher:
         selector = ImpactTestSelector(self.root_dir)
         impacted_tests = selector.select_tests_for_files(changed_files)
         if not impacted_tests:
+            self._save_snapshot(self._snapshot)
             return {
                 "changed_files": changed_files,
                 "impacted_tests": [],
@@ -205,6 +239,7 @@ class SurgicalWatcher:
 
         # Refresh snapshot so generated artifacts don't affect subsequent polls
         self._snapshot = self._scan_files()
+        self._save_snapshot(self._snapshot)
 
         return {
             "changed_files": changed_files,

@@ -10,7 +10,9 @@ Usage:
 import os
 import sys
 import json
+import sqlite3
 import argparse
+import traceback
 from typing import List, Optional
 from . import __version__
 from .recorder.wal_ring import WalRingBuffer
@@ -172,7 +174,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
+    try:
+        return _dispatch_command(args)
+    except sqlite3.DatabaseError as db_err:
+        print(
+            f"[Genesis-Blackbox] Error: WAL database error ({db_err}). "
+            "Run 'blackbox doctor' or remove the corrupted WAL file to reset.",
+            file=sys.stderr,
+        )
+        return 1
 
+
+def _dispatch_command(args) -> int:
     if args.command == "record":
         cmd = args.target_command
         # Filter out leading '--' if passed
@@ -181,14 +194,34 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # Case 1: Target command execution
         if cmd:
-            return run_target(
-                cmd,
-                db_path=args.db,
-                auto_baseline=not args.no_auto_baseline,
-                capture_egress=not args.no_egress_mock,
-                profile_resources=args.profile,
-                capture_sql=args.capture_sql,
-            )
+            try:
+                return run_target(
+                    cmd,
+                    db_path=args.db,
+                    auto_baseline=not args.no_auto_baseline,
+                    capture_egress=not args.no_egress_mock,
+                    profile_resources=args.profile,
+                    capture_sql=args.capture_sql,
+                )
+            except KeyboardInterrupt:
+                return 130
+            except SystemExit as se:
+                return se.code if isinstance(se.code, int) else (0 if se.code is None else 1)
+            except BaseException as exc:
+                # Strip Blackbox wrapper and runpy frames so users see their script traceback
+                user_tb = exc.__traceback__
+                while user_tb is not None:
+                    fname = user_tb.tb_frame.f_code.co_filename.replace("\\", "/")
+                    if (
+                        fname.endswith("/blackbox/cli.py")
+                        or fname.endswith("/blackbox/recorder/runner.py")
+                        or fname == "<frozen runpy>"
+                    ):
+                        user_tb = user_tb.tb_next
+                    else:
+                        break
+                traceback.print_exception(type(exc), exc, user_tb, file=sys.stderr)
+                return 1
 
         # Case 2: Manual event payload recording
         if args.type and args.payload:
@@ -232,6 +265,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
 
         if target_symbol:
+            parent_dir = os.path.dirname(os.path.abspath(target_file))
+            if parent_dir and parent_dir not in ("/", "/tmp", "/var/tmp", os.path.expanduser("~")) and os.path.isdir(parent_dir):
+                graph.parse_directory(parent_dir, max_files=100)
             radius = graph.get_blast_radius(target_symbol, file_path=target_file)
         else:
             # Report all functions in the file

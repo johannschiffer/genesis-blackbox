@@ -152,6 +152,10 @@ def run_target(
         if capture_sql:
             SqlInterceptor.install_sqlite3_global(ring)
         orig_argv = sys.argv[:]
+        orig_sys_path = sys.path[:]
+        script_dir = os.path.dirname(os.path.abspath(target))
+        if script_dir and script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
         sys.argv = list(cmd_args)
         ring.record(event_type="PROCESS_START", payload={"script": target, "argv": cmd_args}, source="blackbox_runner")
         exit_code = 1
@@ -177,6 +181,7 @@ def run_target(
             raise
         finally:
             sys.argv = orig_argv
+            sys.path[:] = orig_sys_path
             if capture_sql:
                 SqlInterceptor.uninstall_sqlite3_global()
             if egress_mocker is not None:

@@ -5,6 +5,7 @@ arguments (with credential and secret redaction), working directories, exit code
 """
 
 import os
+import re
 import sys
 import time
 import shlex
@@ -19,6 +20,7 @@ SENSITIVE_ARG_KEYWORDS = {
     "token", "password", "passwd", "pass", "secret", "key", "api_key",
     "api-key", "auth", "credential", "private", "access_token"
 }
+_BEARER_ARG_RE = re.compile(r"\bBearer\s+[^\s'\",;]+", re.IGNORECASE)
 
 
 def sanitize_arg_value(arg: Any) -> str:
@@ -45,6 +47,9 @@ def sanitize_arg_value(arg: Any) -> str:
             idx = arg.find(prefix)
             arg = arg[:idx] + "[REDACTED_SECRET]"
 
+    if "bearer " in arg.lower():
+        arg = _BEARER_ARG_RE.sub("Bearer [REDACTED]", arg)
+
     # Handle key=value style arguments
     if "=" in arg:
         key, val = arg.split("=", 1)
@@ -66,7 +71,7 @@ def sanitize_command_and_args(args: Any) -> Tuple[str, Any]:
     if isinstance(args, (list, tuple)):
         sanitized_list: List[str] = []
         skip_next = False
-        cmd_name = str(args[0]) if len(args) > 0 else ""
+        cmd_name = sanitize_arg_value(str(args[0])) if len(args) > 0 else ""
 
         for i, item in enumerate(args):
             if skip_next:
@@ -89,7 +94,7 @@ def sanitize_command_and_args(args: Any) -> Tuple[str, Any]:
     if isinstance(args, str):
         cmd_str = args.strip()
         parts = cmd_str.split()
-        cmd_name = parts[0] if parts else ""
+        cmd_name = sanitize_arg_value(parts[0]) if parts else ""
 
         try:
             tokens = shlex.split(cmd_str)
@@ -99,7 +104,7 @@ def sanitize_command_and_args(args: Any) -> Tuple[str, Any]:
             # Fallback simple sanitization
             return (cmd_name, sanitize_arg_value(cmd_str))
 
-    return (str(args), str(args))
+    return (sanitize_arg_value(str(args)), sanitize_arg_value(str(args)))
 
 
 def truncate_stderr(stderr_val: Any, max_len: int = 1000) -> Optional[str]:

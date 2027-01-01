@@ -13,6 +13,18 @@ from ..ast_engine.graph import CodebaseGraph
 from .perf_detector import PerformanceDetector
 
 
+def _scope_events_to_latest_run(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Scopes newest-first WAL events to the most recent run when lifecycle markers exist."""
+    scoped: List[Dict[str, Any]] = []
+    saw_start = False
+    for ev in events:
+        scoped.append(ev)
+        if ev.get("event_type") in ("PROCESS_START", "SUBPROCESS_START"):
+            saw_start = True
+            break
+    return scoped if saw_start else events
+
+
 class CausalCrashCompiler:
     """
     Compiles deterministic, token-compact autopsy reports engineered
@@ -112,9 +124,12 @@ class CausalCrashCompiler:
             elif etype != "EXCEPTION":
                 other_events.append(e)
 
-        n_plus_one_findings = PerformanceDetector().detect_n_plus_one(
-            [e for e in perf_events if _matches_crash_trace(e)] if crash_trace_id else perf_events
+        perf_source = (
+            [e for e in perf_events if _matches_crash_trace(e)]
+            if crash_trace_id
+            else _scope_events_to_latest_run(perf_events)
         )
+        n_plus_one_findings = PerformanceDetector().detect_n_plus_one(perf_source)
         if perf_events:
             all_resources = [e for e in perf_events if e.get("event_type") == "RESOURCE_PROFILE"]
             if all_resources:
@@ -125,12 +140,23 @@ class CausalCrashCompiler:
                 )
                 resource_events = trace_resources or all_resources
 
-        # 3. Compute AST blast-radius
+        # Skip system roots so parse_directory never walks / or /tmp.
         blast_radius: Dict[str, Any] = {}
         target_fn = root_cause.get("function")
         culprit_file = root_cause.get("filename")
 
         if target_fn and self.ast_graph:
+            _skip_roots = {"/", "/tmp", "/var/tmp", os.path.expanduser("~")}
+            for fr in frames:
+                fr_file = fr.get("filename")
+                if fr_file and os.path.isfile(fr_file) and not any(
+                    lib in fr_file for lib in ("lib/python", "site-packages", "/usr/")
+                ):
+                    self.ast_graph.parse_file(fr_file)
+            if culprit_file and os.path.isfile(culprit_file):
+                culprit_dir = os.path.dirname(os.path.abspath(culprit_file))
+                if culprit_dir not in _skip_roots and os.path.isdir(culprit_dir):
+                    self.ast_graph.parse_directory(culprit_dir, max_files=80)
             blast_radius = self.ast_graph.get_blast_radius(
                 target_function=target_fn,
                 file_path=culprit_file if culprit_file and os.path.exists(culprit_file) else None
@@ -246,7 +272,8 @@ class CausalCrashCompiler:
                     args_val = str(p.get("args", "-"))
                     if len(args_val) > 40:
                         args_val = args_val[:37] + "..."
-                    retcode = p.get("returncode", p.get("exit_code", sub.get("status", "0")))
+                    raw_rc = p.get("returncode", p.get("exit_code"))
+                    retcode = "-" if raw_rc is None else raw_rc
                     lat = f"{sub.get('duration_ms', 0):.2f}ms" if sub.get("duration_ms") is not None else "-"
                     status = sub.get("status", "ok")
                     stderr_val = str(p.get("stderr") or "-").replace("\n", " ")
@@ -299,7 +326,21 @@ class CausalCrashCompiler:
 
         if len(frames) > 1:
             md.append("## 4. Execution Stack Trace Frames")
-            for i, f in enumerate(frames):
+            if len(frames) > 25:
+                indexed_frames = (
+                    [(i, frames[i]) for i in range(5)]
+                    + [(-1, None)]
+                    + [(i, frames[i]) for i in range(len(frames) - 15, len(frames))]
+                )
+                omitted_count = len(frames) - 20
+            else:
+                indexed_frames = list(enumerate(frames))
+                omitted_count = 0
+            for i, f in indexed_frames:
+                if i == -1 or f is None:
+                    md.append(f"> *... {omitted_count} intermediate frames omitted for compactness ...*")
+                    md.append("")
+                    continue
                 is_culprit = " (CRASH POINT)" if f == root_cause else ""
                 md.append(f"### Frame {i + 1}: `{f.get('function')}()` in `{f.get('filename')}:{f.get('lineno')}`{is_culprit}")
                 if f.get("code_line"):

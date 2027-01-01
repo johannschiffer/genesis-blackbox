@@ -18,13 +18,30 @@ _ISO_TS_PATTERN = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
 
 _NETWORK_KEYWORDS = (
     "timeouterror", "timed out", "timeout", "connectionerror", "connectionrefused",
-    "econnrefused", "econnreset", "etimedout", "502", "503", "504", "network",
+    "econnrefused", "econnreset", "etimedout", "network",
 )
+_HTTP_TRANSIENT_STATUS_RE = re.compile(r"\b(?:502|503|504)\b")
 _PORT_LOCK_KEYWORDS = (
     "address already in use", "eaddrinuse", "database is locked",
-    "resource temporarily unavailable", "port",
+    "resource temporarily unavailable", "port already in use", "bind failed",
 )
 _TIMESTAMP_UUID_KEYWORDS = ("timestamp", "datetime", "uuid", "nonce", "random", "created_at", "updated_at")
+_TERMINAL_EVENT_TYPES = frozenset({"EXCEPTION", "PROCESS_EXIT", "SUBPROCESS_EXIT"})
+
+
+def _extract_error_text(ev: Dict[str, Any]) -> Tuple[str, bool]:
+    """Extracts error-specific text from a failing event without full payload noise."""
+    payload = ev.get("payload")
+    if not isinstance(payload, dict):
+        return (str(payload or ""), False)
+    parts: List[str] = []
+    for key in ("exception_type", "exception_message", "error"):
+        val = payload.get(key)
+        if val is not None:
+            parts.append(str(val))
+    status_code = payload.get("status_code")
+    is_transient_http = status_code in (502, 503, 504)
+    return (" ".join(parts), is_transient_http)
 
 
 class FlakeAnalyzer:
@@ -86,17 +103,26 @@ class FlakeAnalyzer:
                 f"Run status oscillated between passing and failing ({status_flips} transition(s)) without source hash changes"
             )
 
-        # 2. Check exception messages and payloads across failing runs
+        # Inspect only error fields so headers and code lines do not cause false positives.
         blob_parts: List[str] = []
+        saw_transient_http = False
         for r in runs:
             for ev in r.get("events", []):
                 if ev.get("event_type") == "EXCEPTION" or ev.get("status") == "error":
-                    blob_parts.append(str(ev.get("payload", "")))
+                    text, is_transient_http = _extract_error_text(ev)
+                    if text:
+                        blob_parts.append(text)
+                    if is_transient_http:
+                        saw_transient_http = True
         combined_err = " ".join(blob_parts).lower()
 
         if any(k in combined_err for k in _PORT_LOCK_KEYWORDS):
             causes.append("Port contention or lock collision detected (address/port in use or SQLite lock)")
-        if any(k in combined_err for k in _NETWORK_KEYWORDS):
+        if (
+            saw_transient_http
+            or any(k in combined_err for k in _NETWORK_KEYWORDS)
+            or _HTTP_TRANSIENT_STATUS_RE.search(combined_err)
+        ):
             causes.append("Transient network or timeout failure detected")
         if _UUID_PATTERN.search(combined_err) or _ISO_TS_PATTERN.search(combined_err) or any(
             k in combined_err for k in _TIMESTAMP_UUID_KEYWORDS
@@ -110,8 +136,16 @@ class FlakeAnalyzer:
             try:
                 diff_res = differ.diff()
                 alignments = diff_res.get("alignment_diff", [])
-                seq_shifts = [a for a in alignments if "Event type shift" in str(a.get("diff_note", ""))]
-                if seq_shifts:
+                seq_shifts = []
+                for a in alignments:
+                    if "Event type shift" not in str(a.get("diff_note", "")):
+                        continue
+                    base_type = str(a.get("baseline_type") or "")
+                    fail_type = str(a.get("failing_type") or "")
+                    if base_type in _TERMINAL_EVENT_TYPES or fail_type in _TERMINAL_EVENT_TYPES:
+                        continue
+                    seq_shifts.append(a)
+                if seq_shifts and status_flips >= 1:
                     causes.append("Execution event ordering shifted between passing and failing runs (collection/async race)")
                 div_desc = str((diff_res.get("divergence_point") or {}).get("description", ""))
                 if _UUID_PATTERN.search(div_desc) or _ISO_TS_PATTERN.search(div_desc):

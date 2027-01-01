@@ -8,9 +8,10 @@ import time
 import json
 import uuid
 from typing import Dict, Any, List, Optional, Callable, Tuple
-from urllib.parse import parse_qs
+from urllib.parse import parse_qsl, quote_plus, urlsplit, urlunsplit
 
 from .context import TraceContext, extract_trace_id_from_headers, get_current_span_id, get_current_trace_id
+from .exception_hook import ExceptionHook
 from .wal_ring import WalRingBuffer
 
 SENSITIVE_HEADERS = {
@@ -27,6 +28,50 @@ SENSITIVE_BODY_KEYS = {
     "password", "secret", "token", "auth", "access_token",
     "api_key", "credential", "private_key"
 }
+
+
+_EXTRA_SENSITIVE_QUERY_KEYS = ("key", "sig", "signature", "session", "apikey")
+
+
+def sanitize_query_string(query: str) -> str:
+    """Redacts sensitive query parameter values while leaving safe queries untouched."""
+    if not query:
+        return ""
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True)
+    except Exception:
+        return query
+    changed = False
+    out: List[str] = []
+    for k, v in pairs:
+        kl = str(k).lower()
+        if any(s in kl for s in SENSITIVE_BODY_KEYS) or any(s in kl for s in _EXTRA_SENSITIVE_QUERY_KEYS):
+            out.append(f"{quote_plus(str(k))}=[REDACTED]")
+            changed = True
+        else:
+            out.append(f"{quote_plus(str(k))}={quote_plus(str(v))}")
+    return "&".join(out) if changed else query
+
+
+def _sanitize_url(url: str) -> str:
+    """Redacts userinfo credentials and sensitive query params in HTTP URLs."""
+    raw = str(url or "")
+    if not raw or ("://" not in raw and "?" not in raw):
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except Exception:
+        return raw
+    netloc = parts.netloc
+    changed = False
+    if "@" in netloc:
+        _, host = netloc.rsplit("@", 1)
+        netloc = f"[REDACTED]@{host}"
+        changed = True
+    clean_query = sanitize_query_string(parts.query)
+    if clean_query != parts.query:
+        changed = True
+    return urlunsplit((parts.scheme, netloc, parts.path, clean_query, parts.fragment)) if changed else raw
 
 
 def sanitize_headers(headers: Any) -> Dict[str, str]:
@@ -123,7 +168,7 @@ class BlackboxASGIMiddleware:
 
         method = scope.get("method", "GET")
         path = scope.get("path", "/")
-        query_string = scope.get("query_string", b"").decode("latin1")
+        query_string = sanitize_query_string(scope.get("query_string", b"").decode("latin1"))
         headers = sanitize_headers(scope.get("headers", []))
         trace_id = extract_trace_id_from_headers(headers)
 
@@ -160,6 +205,10 @@ class BlackboxASGIMiddleware:
                 status = "error"
                 error_msg = str(exc)
                 status_code[0] = 500
+                try:
+                    ExceptionHook(wal_ring=self.wal_ring).handle_exception(type(exc), exc, exc.__traceback__)
+                except Exception:
+                    pass
                 raise
             finally:
                 duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -169,7 +218,7 @@ class BlackboxASGIMiddleware:
                 payload = {
                     "method": method,
                     "path": path,
-                    "query": query_string,
+                    "query": sanitize_query_string(query_string),
                     "request_headers": headers,
                     "request_body": sanitize_payload(req_body_raw),
                     "status_code": status_code[0],
@@ -276,7 +325,7 @@ class BlackboxWSGIMiddleware:
         start_time = time.perf_counter()
         method = environ.get("REQUEST_METHOD", "GET")
         path = environ.get("PATH_INFO", "/")
-        query_string = environ.get("QUERY_STRING", "")
+        query_string = sanitize_query_string(environ.get("QUERY_STRING", ""))
 
         raw_headers = []
         for k, v in environ.items():
@@ -330,6 +379,10 @@ class BlackboxWSGIMiddleware:
                 status = "error"
                 error_msg = str(exc)
                 status_code[0] = 500
+                try:
+                    ExceptionHook(wal_ring=self.wal_ring).handle_exception(type(exc), exc, exc.__traceback__)
+                except Exception:
+                    pass
                 raise
             finally:
                 if result is not None and hasattr(result, "close"):
@@ -343,7 +396,7 @@ class BlackboxWSGIMiddleware:
                 payload = {
                     "method": method,
                     "path": path,
-                    "query": query_string,
+                    "query": sanitize_query_string(query_string),
                     "request_headers": headers,
                     "request_body": sanitize_payload(req_body),
                     "status_code": status_code[0],
@@ -413,7 +466,7 @@ class HttpTraceContext:
 
         payload = {
             "method": self.method,
-            "url": self.url,
+            "url": _sanitize_url(self.url),
             "request_headers": self.request_headers,
             "request_body": self.request_body,
             "status_code": self.status_code,

@@ -4,6 +4,7 @@ Captures rich runtime local variable states across call stacks with
 circular-reference protection, depth capping, and automated secret sanitization.
 """
 
+import re
 import sys
 import types
 import threading
@@ -11,6 +12,7 @@ import traceback
 import inspect
 from collections.abc import Mapping
 from typing import Dict, Any, List, Optional, Set
+from urllib.parse import parse_qsl, quote_plus, urlsplit, urlunsplit
 
 
 # Common sensitive keywords to sanitize
@@ -18,6 +20,48 @@ SENSITIVE_KEYS = {
     "password", "secret", "token", "auth", "authorization",
     "key", "api_key", "cookie", "credential", "private", "access_token"
 }
+
+_EXTRA_SENSITIVE_QUERY_KEYS = ("apikey", "sig", "signature", "session", "private_key")
+_URL_RE = re.compile(r"\b(?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?)://[^\s'\"<>]+", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\bBearer\s+[^\s'\",;]+", re.IGNORECASE)
+
+
+def _redact_url_match(match: re.Match) -> str:
+    raw = match.group(0)
+    try:
+        parts = urlsplit(raw)
+    except Exception:
+        return raw
+    changed = False
+    netloc = parts.netloc
+    if "@" in netloc:
+        _, host = netloc.rsplit("@", 1)
+        netloc = f"[REDACTED]@{host}"
+        changed = True
+    query = parts.query
+    if query:
+        pairs = []
+        for k, v in parse_qsl(query, keep_blank_values=True):
+            kl = k.lower()
+            if any(s in kl for s in SENSITIVE_KEYS) or any(s in kl for s in _EXTRA_SENSITIVE_QUERY_KEYS):
+                pairs.append(f"{quote_plus(k)}=[REDACTED]")
+                changed = True
+            else:
+                pairs.append(f"{quote_plus(k)}={quote_plus(v)}")
+        if changed:
+            query = "&".join(pairs)
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment)) if changed else raw
+
+
+def _sanitize_string_secrets(text: str) -> str:
+    """Redacts URL credentials, sensitive query parameters, and Bearer tokens inside strings."""
+    if not text:
+        return text
+    if "://" in text:
+        text = _URL_RE.sub(_redact_url_match, text)
+    if "bearer " in text.lower():
+        text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    return text
 
 
 class SafeSerializer:
@@ -52,12 +96,22 @@ class SafeSerializer:
             return obj
 
         if isinstance(obj, str):
-            if len(obj) > self.max_str_len:
-                return obj[:self.max_str_len] + f"... ({len(obj)} chars)"
-            return obj
+            sanitized = _sanitize_string_secrets(obj)
+            if len(sanitized) > self.max_str_len:
+                return sanitized[:self.max_str_len] + f"... ({len(sanitized)} chars)"
+            return sanitized
 
         if isinstance(obj, (bytes, bytearray)):
             return f"<bytes: {len(obj)} bytes>"
+
+        # Avoid dumping full module/class/function __dict__ trees into WAL/prompts
+        if isinstance(obj, types.ModuleType):
+            return f"<module '{obj.__name__}'>"
+        if isinstance(obj, type):
+            return f"<class '{obj.__module__}.{obj.__qualname__}'>"
+        if isinstance(obj, (types.FunctionType, types.MethodType, types.BuiltinFunctionType, types.BuiltinMethodType)):
+            qname = getattr(obj, "__qualname__", getattr(obj, "__name__", ""))
+            return f"<{type(obj).__name__} '{qname}'>"
 
         # Collections (track visited objects)
         seen.add(obj_id)
@@ -167,9 +221,9 @@ class ExceptionHook:
             except Exception:
                 frame_info["code_line"] = None
 
-            # Deep inspect local variables
+            # Drop pytest assertion-rewriting locals (@py_*).
             if attach_locals:
-                raw_locals = frame.f_locals
+                raw_locals = {k: v for k, v in frame.f_locals.items() if not str(k).startswith("@py_")}
                 frame_info["locals"] = self.serializer.serialize(raw_locals)
 
             frames.append(frame_info)

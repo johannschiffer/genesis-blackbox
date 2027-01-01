@@ -54,6 +54,15 @@ class TestDependencyVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+_GENERATED_REPRODUCERS = frozenset({
+    "test_blackbox_reproduce.py",
+    "test_blackbox_reproduce.mjs",
+    "test_blackbox_reproduce.js",
+    "test_blackbox_reproduce.test.ts",
+    "test_blackbox_reproduce.test.js",
+})
+
+
 class ImpactTestSelector:
     """
     Selects test files impacted by changes in source files
@@ -130,6 +139,8 @@ class ImpactTestSelector:
             # Exclude virtual environments and cache directories
             dirs[:] = [d for d in dirs if d not in (".venv", "venv", ".git", "node_modules", "__pycache__", ".pytest_cache")]
             for f in files:
+                if f in _GENERATED_REPRODUCERS:
+                    continue
                 if ((f.startswith("test_") or f.endswith("_test.py")) and f.endswith(".py")) or f.endswith(js_ts_test_suffixes):
                     test_files.append(os.path.normpath(os.path.join(root, f)))
         return sorted(test_files)

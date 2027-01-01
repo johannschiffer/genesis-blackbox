@@ -36,6 +36,20 @@ CLIENT_DEFAULT_PATHS = {
 }
 
 
+def _find_binary(name: str) -> Optional[str]:
+    """Resolves a CLI binary from PATH or the active Python environment's bin/Scripts dir."""
+    found = shutil.which(name)
+    if found:
+        return found
+    bin_dir = os.path.dirname(os.path.abspath(sys.executable))
+    candidates = [name, f"{name}.exe"] if os.name == "nt" else [name]
+    for cand_name in candidates:
+        cand = os.path.join(bin_dir, cand_name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 class GenesisStackManager:
     """Provisions unified Genesis MCP stack configs and diagnoses cross-server WAL telemetry."""
 
@@ -43,12 +57,28 @@ class GenesisStackManager:
     def build_stack_entries(db_path: str = ".blackbox/wal.sqlite") -> Dict[str, Dict[str, Any]]:
         abs_db = os.path.abspath(db_path)
         shared_env = {"BLACKBOX_DB_PATH": abs_db}
-        return {
-            "blackbox": {
+        uvx_bin = _find_binary("uvx")
+        blackbox_mcp_bin = _find_binary("blackbox-mcp")
+        if uvx_bin:
+            blackbox_entry = {
                 "command": "uvx",
                 "args": ["--from", "genesis-blackbox", "blackbox-mcp", "--db", abs_db],
                 "env": dict(shared_env),
-            },
+            }
+        elif blackbox_mcp_bin:
+            blackbox_entry = {
+                "command": blackbox_mcp_bin,
+                "args": ["--db", abs_db],
+                "env": dict(shared_env),
+            }
+        else:
+            blackbox_entry = {
+                "command": "uvx",
+                "args": ["--from", "genesis-blackbox", "blackbox-mcp", "--db", abs_db],
+                "env": dict(shared_env),
+            }
+        return {
+            "blackbox": blackbox_entry,
             "pgsafe-mcp": {
                 "command": "uvx",
                 "args": ["pgsafe-mcp"],
@@ -167,14 +197,16 @@ class GenesisStackManager:
                 info["durations"].append(float(dur))
 
             err_text = str(payload.get("error") or "")
+            err_lower = err_text.lower()
             is_block = bool(payload.get("blocked")) or any(
-                marker in err_text
+                marker in err_lower
                 for marker in (
-                    "Security Guard Blocked",
-                    "Blocked URL",
-                    "Blocked outbound",
-                    "SYSFLOW_ALLOWED_COMMANDS",
-                    "Shell metacharacters",
+                    "security guard blocked",
+                    "security block",
+                    "blocked url",
+                    "blocked outbound",
+                    "sysflow_allowed_commands",
+                    "shell metacharacters",
                 )
             )
             if is_block:
@@ -292,6 +324,7 @@ class GenesisStackManager:
                 git_repo = False
 
         python_ok = sys.version_info >= (3, 10)
+        uvx_bin = _find_binary("uvx")
         runtime_info = {
             "python_version": sys.version.split()[0],
             "python_supported": python_ok,
@@ -300,6 +333,7 @@ class GenesisStackManager:
             "node_version": node_version,
             "git_available": bool(git_bin),
             "git_repo": git_repo,
+            "uvx_available": bool(uvx_bin),
         }
 
         wal_exists = abs_db != ":memory:" and os.path.isfile(abs_db)
@@ -354,7 +388,7 @@ class GenesisStackManager:
             os.path.join(os.path.dirname(abs_root), "build", "repos"),
         ]
         for srv in GENESIS_MCP_SERVERS:
-            bin_path = shutil.which(srv)
+            bin_path = _find_binary(srv)
             local_repo = None
             if srv == "blackbox-mcp":
                 for cand in (abs_root, os.path.join(abs_root, "blackbox")):
@@ -390,6 +424,8 @@ class GenesisStackManager:
             warnings.append("Python >= 3.10 is required.")
         if not wal_ok:
             warnings.append(f"WAL health check issue: {wal_quick_check}")
+        if not runtime_info["uvx_available"]:
+            warnings.append("`uvx` not found on PATH; MCP entries using `uvx` require `uv` installed.")
         if not any(v["exists"] for v in mcp_configs.values()):
             warnings.append("No MCP client stack configuration found (run `blackbox init-stack`).")
 

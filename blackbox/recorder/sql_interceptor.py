@@ -6,16 +6,12 @@ Compatible with standard DB-API (sqlite3, psycopg2), asyncpg, and SQLAlchemy.
 """
 
 import os
-import sqlite3
-import threading
-import os
+import re
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 from .wal_ring import WalRingBuffer
-
-_SQL_HOOK_STATE = threading.local()
 
 _sql_hook_state = threading.local()
 
@@ -23,6 +19,99 @@ SENSITIVE_SQL_KEYS = {
     "password", "passwd", "secret", "token", "auth", "key",
     "api_key", "credential", "private", "access_token", "hash"
 }
+
+_INSERT_RE = re.compile(
+    r"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+[`\"\[]?[\w.]+[`\"\]]?\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+_PLACEHOLDER_RE = re.compile(r"\?|%s|\$\d+")
+_ASSIGN_PLACEHOLDER_RE = re.compile(
+    r"[`\"\[]?(\w+)[`\"\]]?\s*(?:=|!=|<>|\bIS\b|\bLIKE\b)\s*(\?|%s)$",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_sql_col(name: str) -> bool:
+    col_lower = name.strip().strip("`\"[]").lower()
+    return any(s in col_lower for s in SENSITIVE_SQL_KEYS)
+
+
+def _split_sql_csv(text: str) -> List[str]:
+    """Splits a SQL column or VALUES list by commas while respecting quotes and parens."""
+    parts: List[str] = []
+    buf: List[str] = []
+    quote: Optional[str] = None
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    buf.append(text[i + 1])
+                    i += 1
+                else:
+                    quote = None
+        else:
+            if ch in ("'", '"', "`"):
+                quote = ch
+                buf.append(ch)
+            elif ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")" and depth > 0:
+                depth -= 1
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+                i += 1
+                continue
+            else:
+                buf.append(ch)
+        i += 1
+    if buf:
+        parts.append("".join(buf).strip())
+    return parts
+
+
+def _extract_sensitive_param_indices(query: Optional[str]) -> Set[int]:
+    """Identifies 0-based positional placeholder indices bound to sensitive SQL columns."""
+    if not query:
+        return set()
+    indices: Set[int] = set()
+
+    insert_match = _INSERT_RE.search(query)
+    if insert_match:
+        cols = _split_sql_csv(insert_match.group(1))
+        vals = _split_sql_csv(insert_match.group(2))
+        param_idx = 0
+        for col, val in zip(cols, vals):
+            ph_match = _PLACEHOLDER_RE.search(val)
+            if not ph_match:
+                continue
+            token = ph_match.group(0)
+            target_idx = int(token[1:]) - 1 if token.startswith("$") else param_idx
+            if _is_sensitive_sql_col(col):
+                indices.add(target_idx)
+            if not token.startswith("$"):
+                param_idx += 1
+        return indices
+
+    # Scan sequential positional placeholders in UPDATE SET / WHERE clauses
+    pos = 0
+    for m in _PLACEHOLDER_RE.finditer(query):
+        token = m.group(0)
+        if token.startswith("$"):
+            continue
+        prefix = query[max(0, m.start() - 64):m.end()]
+        assign = _ASSIGN_PLACEHOLDER_RE.search(prefix)
+        if assign and assign.end() == len(prefix) and _is_sensitive_sql_col(assign.group(1)):
+            indices.add(pos)
+        pos += 1
+    return indices
 
 
 def _sanitize_value(val: Any) -> Any:
@@ -37,7 +126,7 @@ def _sanitize_value(val: Any) -> Any:
     return str(val)
 
 
-def sanitize_sql_params(params: Any) -> Any:
+def sanitize_sql_params(params: Any, query: Optional[str] = None) -> Any:
     """Sanitizes bound SQL parameters, redacting passwords, tokens, and secrets."""
     if params is None:
         return None
@@ -55,9 +144,15 @@ def sanitize_sql_params(params: Any) -> Any:
         return sanitized
 
     if isinstance(params, (list, tuple)):
+        sensitive_indices = _extract_sensitive_param_indices(query)
+        # Recursively sanitize executemany rows instead of stringifying raw tuples
+        if params and all(isinstance(item, (list, tuple)) for item in params):
+            return [sanitize_sql_params(row, query=query) for row in params]
         sanitized_list = []
-        for item in params:
-            if isinstance(item, dict):
+        for idx, item in enumerate(params):
+            if idx in sensitive_indices:
+                sanitized_list.append("[REDACTED]")
+            elif isinstance(item, dict):
                 sanitized_list.append(sanitize_sql_params(item))
             elif isinstance(item, str) and any(s in item.lower() for s in ["password=", "token="]):
                 sanitized_list.append("[REDACTED]")
@@ -105,7 +200,7 @@ class SqlTraceContext:
 
         payload = {
             "query": self.query,
-            "params": sanitize_sql_params(self.params),
+            "params": sanitize_sql_params(self.params, query=self.query),
             "database": self.database,
             "rows_affected": self.rows_affected
         }
@@ -130,10 +225,18 @@ class SqlTraceContext:
 class TracedCursor:
     """Wrapper around any DB-API cursor that intercepts execution calls."""
 
+    _WRAPPER_ATTRS = frozenset({"_cursor", "_wal_ring", "_database"})
+
     def __init__(self, cursor: Any, wal_ring: WalRingBuffer, database: str = "sqlite"):
         self._cursor = cursor
         self._wal_ring = wal_ring
         self._database = database
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._WRAPPER_ATTRS:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._cursor, name, value)
 
     def execute(self, query: str, params: Any = None) -> Any:
         with SqlTraceContext(self._wal_ring, query, params, database=self._database) as tracer:
@@ -169,10 +272,18 @@ class TracedCursor:
 class TracedConnection:
     """Wrapper around a DB-API connection providing auto-traced cursors."""
 
+    _WRAPPER_ATTRS = frozenset({"_conn", "_wal_ring", "_database"})
+
     def __init__(self, conn: Any, wal_ring: WalRingBuffer, database: str = "sqlite3"):
         self._conn = conn
         self._wal_ring = wal_ring
         self._database = database
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in self._WRAPPER_ATTRS:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._conn, name, value)
 
     def cursor(self, *args, **kwargs) -> TracedCursor:
         c = self._conn.cursor(*args, **kwargs)
@@ -185,12 +296,6 @@ class TracedConnection:
     def executemany(self, query: str, seq_of_params: Sequence[Any]) -> Any:
         c = self.cursor()
         return c.executemany(query, seq_of_params)
-
-    def executescript(self, sql_script: str) -> Any:
-        with SqlTraceContext(self._wal_ring, sql_script, None, database=self._database) as tracer:
-            result = self._conn.executescript(sql_script)
-            tracer.set_rows_affected(0)
-            return result
 
     def executescript(self, sql_script: str) -> Any:
         with SqlTraceContext(self._wal_ring, sql_script, None, database=self._database) as tracer:
@@ -320,7 +425,7 @@ class SqlInterceptor:
                     status="ok",
                     payload={
                         "query": statement.strip(),
-                        "params": sanitize_sql_params(parameters),
+                        "params": sanitize_sql_params(parameters, query=statement),
                         "database": getattr(engine.dialect, "name", "sql"),
                         "rows_affected": rowcount
                     }
@@ -339,7 +444,7 @@ class SqlInterceptor:
                     status="error",
                     payload={
                         "query": exception_context.statement.strip() if exception_context.statement else "",
-                        "params": sanitize_sql_params(exception_context.parameters),
+                        "params": sanitize_sql_params(exception_context.parameters, query=exception_context.statement),
                         "database": getattr(engine.dialect, "name", "sql"),
                         "error": str(exception_context.original_exception),
                         "error_type": type(exception_context.original_exception).__name__

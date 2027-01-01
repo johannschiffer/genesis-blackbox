@@ -195,14 +195,20 @@ class CrashReproducer:
             "  try {",
             "    result = await targetFunc(reconstructedArgs);",
             "  } catch (err) {",
-            "    if (err instanceof TypeError && typeof targetFunc === 'function') {",
+            "    if (err instanceof TypeError && typeof targetFunc === 'function' && Object.keys(reconstructedArgs).length > 1) {",
             "      result = await targetFunc(...Object.values(reconstructedArgs));",
             "    } else {",
             "      throw err;",
             "    }",
             "  }",
             "",
-            "  assert.ok(result !== undefined || result === undefined);",
+            "  if (typeof result === 'number') {",
+            "    assert.ok(!Number.isNaN(result), 'Target function returned NaN');",
+            "  } else if (result && typeof result === 'object') {",
+            "    for (const [k, v] of Object.entries(result)) {",
+            "      assert.ok(!(typeof v === 'number' && Number.isNaN(v)), `Target function returned NaN for '${k}'`);",
+            "    }",
+            "  }",
             "});",
             ""
         ]
@@ -218,6 +224,31 @@ class CrashReproducer:
         culprit_line = root_cause.get("lineno", 0)
         locals_dict = root_cause.get("locals") or {}
 
+        # Walk back past comprehensions/generators/lambdas/module frames to the enclosing callable
+        if str(culprit_func).startswith("<"):
+            for frame in reversed(payload.get("frames") or []):
+                fn = str(frame.get("function", ""))
+                fname = str(frame.get("filename", ""))
+                if not fn or fn.startswith("<"):
+                    continue
+                if any(lib in fname for lib in ("lib/python", "site-packages", "/usr/")):
+                    continue
+                culprit_file = fname
+                culprit_func = fn
+                culprit_line = frame.get("lineno", culprit_line)
+                locals_dict = frame.get("locals") or {}
+                break
+
+        # Detect instance method crashes so _load_target_function() can reconstruct `self`
+        target_class_name = None
+        target_self_attrs: Dict[str, Any] = {}
+        self_val = locals_dict.get("self")
+        if isinstance(self_val, dict) and isinstance(self_val.get("__class__"), str):
+            target_class_name = self_val["__class__"]
+            raw_attrs = self_val.get("attributes")
+            if isinstance(raw_attrs, dict):
+                target_self_attrs = raw_attrs
+
         # Fetch preceding SQL, HTTP, and SUBPROCESS events
         recent_events = self.wal_ring.query_recent(limit=50)
         sub_events = [e for e in recent_events if e.get("event_type") in ("SUBPROCESS", "subprocess")]
@@ -229,11 +260,16 @@ class CrashReproducer:
         egress_stubs = EgressMocker.extract_egress_stubs(recent_events, trace_id=crash_trace_id)
         egress_mock_block = EgressMocker.synthesize_python_mock_block(egress_stubs) if egress_stubs else ""
 
-        # Filter local variables (remove dunders and private variables)
+        _NON_DATA_PREFIXES = (
+            "<module '", "<class '", "<function '", "<method '", "<builtin_function_or_method '",
+        )
         clean_locals = {}
         for k, v in locals_dict.items():
-            if not k.startswith("__") and not k.startswith("@"):
-                clean_locals[k] = v
+            if k.startswith("__") or k.startswith("@") or (target_class_name and k == "self"):
+                continue
+            if isinstance(v, str) and v.startswith(_NON_DATA_PREFIXES):
+                continue
+            clean_locals[k] = v
 
         safe_doc_msg = _doc_safe(exc_msg, '"""')
         safe_doc_file = _doc_safe(str(culprit_file).replace("\\", "/"), '"""')
@@ -251,6 +287,7 @@ class CrashReproducer:
             "",
             "import os",
             "import sys",
+            "import importlib",
             "import importlib.util",
             "import inspect",
             "import asyncio",
@@ -259,26 +296,70 @@ class CrashReproducer:
             "",
             f'TARGET_FILE = {repr(abs_target)}',
             f'TARGET_FUNCTION_NAME = {repr(culprit_func)}',
+            f'TARGET_CLASS_NAME = {repr(target_class_name)}',
+            f'TARGET_SELF_ATTRS = {_safe_repr(target_self_attrs)}',
             f'EXPECTED_EXCEPTION = {repr(exc_type)}',
             "",
             "",
             "def _load_target_function():",
-            '    """Dynamically loads the target function from the culprit source file."""',
+            '    """Dynamically loads the target function or bound method from the culprit source file."""',
             '    if not TARGET_FILE or not os.path.isfile(TARGET_FILE):',
             '        pytest.skip(f"Source file {TARGET_FILE} not found on disk.")',
             '    ',
-            '    target_dir = os.path.dirname(os.path.abspath(TARGET_FILE))',
-            '    if target_dir and target_dir not in sys.path:',
-            '        sys.path.insert(0, target_dir)',
-            '    module_name = "blackbox_reproduced_target"',
-            '    spec = importlib.util.spec_from_file_location(module_name, TARGET_FILE)',
-            '    if spec is None or spec.loader is None:',
-            '        pytest.fail(f"Could not load module spec for {TARGET_FILE}")',
-            '    target_module = importlib.util.module_from_spec(spec)',
-            '    sys.modules[module_name] = target_module',
-            '    spec.loader.exec_module(target_module)',
+            '    abs_target = os.path.abspath(TARGET_FILE)',
+            '    target_dir = os.path.dirname(abs_target)',
+            '    target_module = None',
+            '    pkg_parts = []',
+            '    cur_dir = target_dir',
+            '    while cur_dir and os.path.isfile(os.path.join(cur_dir, "__init__.py")):',
+            '        pkg_parts.append(os.path.basename(cur_dir))',
+            '        parent = os.path.dirname(cur_dir)',
+            '        if parent == cur_dir:',
+            '            break',
+            '        cur_dir = parent',
+            '    if pkg_parts:',
+            '        pkg_parts.reverse()',
+            '        stem = os.path.splitext(os.path.basename(abs_target))[0]',
+            '        dotted_name = ".".join(pkg_parts + [stem])',
+            '        if cur_dir and cur_dir not in sys.path:',
+            '            sys.path.insert(0, cur_dir)',
+            '        sys.modules.pop(dotted_name, None)',
+            '        try:',
+            '            target_module = importlib.import_module(dotted_name)',
+            '        except Exception:',
+            '            target_module = None',
+            '    if target_module is None:',
+            '        if target_dir and target_dir not in sys.path:',
+            '            sys.path.insert(0, target_dir)',
+            '        module_name = "blackbox_reproduced_target"',
+            '        spec = importlib.util.spec_from_file_location(module_name, abs_target)',
+            '        if spec is None or spec.loader is None:',
+            '            pytest.fail(f"Could not load module spec for {TARGET_FILE}")',
+            '        target_module = importlib.util.module_from_spec(spec)',
+            '        sys.modules[module_name] = target_module',
+            '        spec.loader.exec_module(target_module)',
             '    ',
+            '    if TARGET_CLASS_NAME:',
+            '        cls = getattr(target_module, TARGET_CLASS_NAME, None)',
+            '        if cls is not None and hasattr(cls, TARGET_FUNCTION_NAME):',
+            '            inst = cls.__new__(cls)',
+            '            if isinstance(TARGET_SELF_ATTRS, dict):',
+            '                for attr_k, attr_v in TARGET_SELF_ATTRS.items():',
+            '                    try:',
+            '                        setattr(inst, attr_k, attr_v)',
+            '                    except Exception:',
+            '                        pass',
+            '            return getattr(inst, TARGET_FUNCTION_NAME)',
             '    func = getattr(target_module, TARGET_FUNCTION_NAME, None)',
+            '    if func is None:',
+            '        for _, obj in inspect.getmembers(target_module, inspect.isclass):',
+            '            if obj.__module__ == target_module.__name__ and hasattr(obj, TARGET_FUNCTION_NAME):',
+            '                try:',
+            '                    inst = obj.__new__(obj)',
+            '                    func = getattr(inst, TARGET_FUNCTION_NAME)',
+            '                    break',
+            '                except Exception:',
+            '                    pass',
             '    if func is None:',
             '        pytest.fail(f"Function {TARGET_FUNCTION_NAME} not found in {TARGET_FILE}")',
             '    return func',

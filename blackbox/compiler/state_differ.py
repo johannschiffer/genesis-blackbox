@@ -10,6 +10,7 @@ import time
 import math
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple, Set
+from urllib.parse import urlsplit, urlunsplit
 from ..recorder.wal_ring import WalRingBuffer
 
 
@@ -410,6 +411,25 @@ class StateDiffer:
 
         return alignment, divergence
 
+    @staticmethod
+    def _normalize_http_target(raw: Any) -> Any:
+        """Normalizes ephemeral loopback ports so local test server restarts do not trigger false diffs."""
+        if not isinstance(raw, str) or not raw.startswith(("http://", "https://")):
+            return raw
+        try:
+            parts = urlsplit(raw)
+        except Exception:
+            return raw
+        hostname = parts.hostname
+        if hostname in ("127.0.0.1", "localhost", "::1") and parts.port is not None:
+            host_part = f"[{hostname}]" if ":" in hostname else hostname
+            userinfo = ""
+            if "@" in parts.netloc:
+                userinfo = parts.netloc.rsplit("@", 1)[0] + "@"
+            netloc = f"{userinfo}{host_part}:<ephemeral>"
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        return raw
+
     def _compare_payload_shapes(self, event_type: str, b_payload: Any, f_payload: Any) -> Optional[str]:
         """Checks for bind param shape mutations or HTTP payload schema shifts."""
         if not isinstance(b_payload, dict) or not isinstance(f_payload, dict):
@@ -435,7 +455,7 @@ class StateDiffer:
         if event_type in ("HTTP_REQ", "HTTP_CLIENT", "HTTP_RESP", "http_transaction"):
             b_path = b_payload.get("path", b_payload.get("url"))
             f_path = f_payload.get("path", f_payload.get("url"))
-            if b_path != f_path:
+            if self._normalize_http_target(b_path) != self._normalize_http_target(f_path):
                 return f"HTTP target path changed: '{b_path}' vs '{f_path}'"
 
             # Check JSON body keys
